@@ -4784,6 +4784,7 @@ ${memberPortalUrl}
           window.FitSmartCard.stopAutoListen();           // no listener on other tabs
         }
       }
+      if (tab === 'register') renderRegistrationSubscriptions(); // sync cards with Settings plans
       if (tab === 'search') {
         document.getElementById('searchResults').innerHTML = '';
         updateSearchMemberList();
@@ -7098,6 +7099,32 @@ ${memberPortalUrl}
       if (regSelect) regSelect.innerHTML = opts;
       const renewSelect = document.getElementById('membershipPaymentSubscriptionType');
       if (renewSelect) renewSelect.innerHTML = opts;
+      renderRegistrationSubscriptions();
+    }
+
+    // Registration subscription cards are the Settings plans — one source of
+    // truth. Rendered from window.subscriptionPlans so they never diverge.
+    function renderRegistrationSubscriptions() {
+      const container = document.querySelector('#register .subscription-cards');
+      if (!container) return;
+      const plans = (window.subscriptionPlans || [])
+        .filter(p => p.active !== false)
+        .sort((a, b) => (a.order || 0) - (b.order || 0));
+      if (!plans.length) return; // keep the static fallback until plans load
+      const prevType = window.selectedSubscription?.type || null;
+      const planCards = plans.map(p => {
+        const vis = (p.remainingVisits == null) ? '' : String(p.remainingVisits);
+        return `<div class="subscription-card" data-type="${p.type}" data-price="${p.price}" data-duration="${p.durationDays}" data-visits="${vis}">
+          ${p.name}<br><span class="text-2xl font-bold">${p.price}₾</span>
+        </div>`;
+      }).join('');
+      // "სხვა" stays as an ad-hoc custom option (not a stored plan).
+      container.innerHTML = planCards + `<div class="subscription-card" data-type="other">სხვა</div>`;
+      // Re-apply any prior selection so a plan reload doesn't clear the choice.
+      if (prevType) {
+        const sel = container.querySelector(`.subscription-card[data-type="${prevType}"]`);
+        if (sel) sel.classList.add('selected');
+      }
     }
 
     async function loadSubscriptionPlansFromRest() {
@@ -7413,15 +7440,25 @@ ${memberPortalUrl}
         document.body.classList.add('light-mode');
         document.querySelector('.theme-toggle i').className = 'fas fa-moon';
       }
-      document.querySelectorAll('.subscription-card').forEach(c => c.addEventListener('click', function() {
-        document.querySelectorAll('.subscription-card').forEach(x => x.classList.remove('selected'));
-        this.classList.add('selected');
-        window.selectedSubscription = {
-          type: this.dataset.type, 
-          price: +this.dataset.price
-        };
-        document.getElementById('customSubscriptionFields').style.display = this.dataset.type === 'other' ? 'block' : 'none';
-      }));
+      // Delegated: the registration cards are rendered dynamically from the
+      // Settings plans, so one listener on the container covers them all.
+      const subCardsContainer = document.querySelector('#register .subscription-cards');
+      if (subCardsContainer) {
+        subCardsContainer.addEventListener('click', function(e) {
+          const card = e.target.closest('.subscription-card');
+          if (!card) return;
+          subCardsContainer.querySelectorAll('.subscription-card').forEach(x => x.classList.remove('selected'));
+          card.classList.add('selected');
+          const dv = card.dataset.visits;
+          window.selectedSubscription = {
+            type: card.dataset.type,
+            price: +card.dataset.price || 0,
+            durationDays: card.dataset.duration ? +card.dataset.duration : null,
+            remainingVisits: (dv === '' || dv == null) ? null : (+dv || null)
+          };
+          document.getElementById('customSubscriptionFields').style.display = card.dataset.type === 'other' ? 'block' : 'none';
+        });
+      }
       
       document.getElementById('registrationForm').addEventListener('submit', async e => {
         e.preventDefault();
@@ -7439,18 +7476,22 @@ ${memberPortalUrl}
         btn.disabled = true; 
         btn.innerHTML = '<div class="spinner"></div>';
         try {
-          const start = new Date(); 
-          let end = setToEndOfDay(addMonthsPreserveDay(start, 1)); 
-          let visits = null; 
-          let price = window.selectedSubscription.price; 
+          const start = new Date();
+          let end = setToEndOfDay(addMonthsPreserveDay(start, 1));
+          let visits = null;
+          let price = window.selectedSubscription.price;
           let type = window.selectedSubscription.type;
-          
-          if (type === '12visits') { 
-            visits = 12; 
-          }
-          else if (type === 'single_visit') {
-            end = setToEndOfDay(start);
-            visits = 1;
+
+          if (type !== 'other') {
+            // Driven entirely by the selected Settings plan (duration + visits),
+            // so registration and the Settings plans never diverge.
+            const durationDays = window.selectedSubscription.durationDays;
+            visits = window.selectedSubscription.remainingVisits ?? null;
+            if (durationDays === 1) {
+              end = setToEndOfDay(start);
+            } else if (durationDays) {
+              end = setToEndOfDay(addMonthsPreserveDay(start, Math.round(durationDays / 30)));
+            }
           }
           else if (type === 'other') {
             const cp = +document.getElementById('customPrice').value;

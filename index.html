@@ -30,11 +30,11 @@
   <!-- QR Code Scanner -->
   <script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
   
-  <script type="module" src="/assets/js/app.js?v=20260907f"></script>
+  <script type="module" src="/assets/js/app.js?v=20261122a"></script>
   <!-- Smart Card layer — isolated & additive. Safe to remove; the rest works unchanged. -->
-  <script defer src="/assets/js/smartcard.js?v=20260907f"></script>
+  <script defer src="/assets/js/smartcard.js?v=20261122a"></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
-  <link rel="stylesheet" href="/assets/css/styles.css?v=20260907f">
+  <link rel="stylesheet" href="/assets/css/styles.css?v=20261122a">
   <style>
     .pw-toggle-btn { position:absolute; right:12px; top:50%; transform:translateY(-50%); background:none; border:none; color:#475569; cursor:pointer; padding:4px; font-size:0.85rem; z-index:1; }
     .pw-toggle-btn:hover { color:#94a3b8; }
@@ -270,20 +270,23 @@
           </div>
           
           <h3 class="text-xl font-bold mt-10 mb-6 text-center">აბონემენტი</h3>
+          <!-- Subscription cards are rendered from the Settings plans
+               (window.subscriptionPlans) by renderRegistrationSubscriptions();
+               these static cards are only a fallback until the plans load. -->
           <div class="subscription-cards">
-            <div class="subscription-card" data-type="12visits" data-price="70">
+            <div class="subscription-card" data-type="12visits" data-price="70" data-duration="30" data-visits="12">
               12 ვარჯიში<br><span class="text-2xl font-bold">70₾</span>
             </div>
-            <div class="subscription-card" data-type="morning" data-price="90">
+            <div class="subscription-card" data-type="morning" data-price="90" data-duration="30" data-visits="">
               დილის ულიმიტო<br><span class="text-2xl font-bold">90₾</span>
             </div>
-            <div class="subscription-card" data-type="unlimited" data-price="110">
+            <div class="subscription-card" data-type="unlimited" data-price="110" data-duration="30" data-visits="">
               ულიმიტო<br><span class="text-2xl font-bold">110₾</span>
             </div>
-            <div class="subscription-card" data-type="other">სხვა</div>
-            <div class="subscription-card" data-type="single_visit" data-price="15">
+            <div class="subscription-card" data-type="single_visit" data-price="15" data-duration="1" data-visits="1">
               ერთჯერადი ვიზიტი<br><span class="text-2xl font-bold">15₾</span>
             </div>
+            <div class="subscription-card" data-type="other">სხვა</div>
           </div>
           
           <div id="customSubscriptionFields" style="display:none" class="form-grid mt-6">
