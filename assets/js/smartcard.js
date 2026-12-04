@@ -247,6 +247,9 @@
     return res.ok || res.status === 404; // 404 = already gone → treat as deleted
   }
 
+  // Set while a read is awaiting a card; a keyboard-wedge tap resolves it.
+  let wedgePending = null;
+
   // ── Reader agent client ───────────────────────────────────────────────────
   // Every call fails soft: any network/agent error returns a structured result
   // rather than throwing, so a missing reader never breaks the caller.
@@ -270,7 +273,8 @@
      * Returns { ok, type, uid } or { ok:false, error, code }.
      * code 'no_stable_id' → the card cannot be used as a credential.
      */
-    async readCard(timeoutMs = 20000) {
+    // Read via the local PC/SC agent (SCR3310 contact reader).
+    async agentRead(timeoutMs = 20000) {
       try {
         const ctrl = new AbortController();
         const t = setTimeout(() => ctrl.abort(), timeoutMs + 2000);
@@ -284,6 +288,28 @@
       } catch (e) {
         return { ok: false, error: e.name === 'AbortError' ? 'timeout' : 'agent_unavailable', code: 'agent_unavailable' };
       }
+    },
+
+    /**
+     * Read a card from EITHER source, whichever comes first:
+     *   - the keyboard-wedge USB RFID reader (types the card number + Enter;
+     *     needs no agent and works directly on the live HTTPS site), or
+     *   - the local PC/SC agent (SCR3310 contact reader).
+     * If the agent is simply absent we keep waiting for a wedge tap.
+     */
+    readCard(timeoutMs = 20000) {
+      return new Promise((resolve) => {
+        let done = false;
+        const finish = (r) => { if (done) return; done = true; if (wedgePending === arm) wedgePending = null; clearTimeout(timer); resolve(r); };
+        const arm = (uid) => finish({ ok: true, type: CRED_TYPE.GENERIC_SMART_CARD, uid: String(uid) });
+        wedgePending = arm; // a wedge tap resolves this read
+        const timer = setTimeout(() => finish({ ok: false, error: 'timeout', code: 'timeout' }), timeoutMs);
+        // The contact agent only ends the race on a real card or a definitively
+        // unreadable one; agent-absent/timeout leaves the wedge + timer to decide.
+        this.agentRead(timeoutMs).then((r) => {
+          if (r.ok || r.code === 'no_stable_id') finish(r);
+        }).catch(() => {});
+      });
     },
   };
 
@@ -663,6 +689,51 @@
     if (typeof window.showMemberFromCard === 'function') window.showMemberFromCard(member);
   }
 
+  // ── Keyboard-wedge RFID reader ──────────────────────────────────────────────
+  // A USB "keyboard wedge" reader types the card number followed by Enter. We
+  // detect that fast burst globally, strip it from any focused field, and route
+  // it like any other card read. Needs no agent and works on the live site.
+  function routeWedge(uid) {
+    if (!isEnabled()) return;
+    if (wedgePending) { const f = wedgePending; wedgePending = null; f(uid); return; }
+    // Nothing is actively awaiting a read → route by the visible tab.
+    const tab = document.querySelector('.tab-content.active')?.id;
+    const read = { ok: true, type: CRED_TYPE.GENERIC_SMART_CARD, uid: String(uid) };
+    if (tab === 'checkin') autoCheckin(read);
+    else if (tab === 'search') autoSearch(read);
+  }
+
+  (function initWedgeReader() {
+    let buf = '', startT = 0, lastT = 0;
+    const GAP = 60, MINLEN = 4, MAXLEN = 32;
+    function cleanField(text) {
+      const el = document.activeElement;
+      if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') && typeof el.value === 'string' && el.value.endsWith(text)) {
+        el.value = el.value.slice(0, -text.length);
+        try { el.dispatchEvent(new Event('input', { bubbles: true })); } catch (_) {}
+      }
+    }
+    document.addEventListener('keydown', function (e) {
+      if (!isEnabled()) return;
+      const now = Date.now();
+      if (e.key === 'Enter') {
+        const fast = buf.length >= MINLEN && buf.length <= MAXLEN && (now - lastT) < 200 && (now - startT) < 2000;
+        if (fast) {
+          const uid = buf; buf = '';
+          e.preventDefault(); e.stopPropagation();   // don't submit a form
+          cleanField(uid);                            // remove the typed digits
+          routeWedge(uid);
+        } else { buf = ''; }
+        return;
+      }
+      if (e.key && e.key.length === 1 && /[0-9A-Za-z]/.test(e.key)) {
+        if (now - lastT > GAP) { buf = ''; startT = now; } // slow gap → human, restart
+        buf += e.key;
+        lastT = now;
+      }
+    }, true);
+  })();
+
   // ── Registration: pending card (linked after the member is created) ────────
   let pendingRegisterCard = null; // { type, uid }
 
@@ -742,7 +813,8 @@
     panel.innerHTML = `
       <h3 class="panel-title" style="margin:0 0 8px;">Smart Card — შესასვლელი ბარათები</h3>
       <p style="color:var(--text-muted,#94a3b8);font-size:0.88rem;margin:0 0 16px;">
-        ბარათით შესვლა და რეგისტრაციისას ბარათის მიბმა. საჭიროებს ლოკალურ წამკითხველ აგენტს.
+        ბარათით შესვლა და რეგისტრაციისას ბარათის მიბმა. USB RFID წამკითხველი (keyboard)
+        პირდაპირ მუშაობს; საქართველოს ID-სთვის საჭიროა ლოკალური აგენტი.
       </p>
       <label style="display:flex;align-items:center;gap:12px;cursor:pointer;margin-bottom:14px;">
         <input type="checkbox" ${on ? 'checked' : ''} onchange="window.FitSmartCard._toggle(this.checked)" style="width:20px;height:20px;accent-color:#3b82f6;">
