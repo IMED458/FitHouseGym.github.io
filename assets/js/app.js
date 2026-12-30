@@ -1,5 +1,5 @@
 import { initializeApp } from "https://www.gstatic.com/firebasejs/9.23.0/firebase-app.js";
-    import { initializeFirestore, collection, addDoc, setDoc, doc, onSnapshot, query, deleteDoc, orderBy, limit } from "https://www.gstatic.com/firebasejs/9.23.0/firebase-firestore.js";
+    import { initializeFirestore, persistentLocalCache, persistentMultipleTabManager, collection, doc, onSnapshot, query, where, orderBy, limit } from "https://www.gstatic.com/firebasejs/9.23.0/firebase-firestore.js";
 
     // TODO: გადაიტანე .env ფაილში production-ზე
     const ENV = window.__ENV__ || {};
@@ -21,7 +21,10 @@ import { initializeApp } from "https://www.gstatic.com/firebasejs/9.23.0/firebas
     const app = initializeApp(firebaseConfig);
     const db = initializeFirestore(app, {
       experimentalForceLongPolling: true,
-      useFetchStreams: false
+      useFetchStreams: false,
+      // Keeps the last known data on the device: reloads within 30 minutes only
+      // download changes, and the lists stay usable when Firestore is down.
+      localCache: persistentLocalCache({ tabManager: persistentMultipleTabManager() })
     });
     const STAFF_PASSWORD_HASH = "03ac674216f3e15c761ee1a5e255f067953623c8b388b4459e13f978d7c846f4";
     const ADMIN_PASSWORD_HASH = "25f43b1486ad95a1398e3eeb3d83bc4010015fcc9bedb35b432e00298d5021f7";
@@ -101,119 +104,306 @@ import { initializeApp } from "https://www.gstatic.com/firebasejs/9.23.0/firebas
     const GYM_SETTINGS_COLLECTION = 'gym_settings';
 
     // ────────────────────────────────────────────────────────────────────────
-    // FitSync — offline-safe write gateway.
-    // The normal ONLINE path stays UNCHANGED: every caller still attempts its own
-    // Firestore write first. ONLY when a write FAILS (daily quota / offline /
-    // transient) is the operation handed to FitSync, which persists it in
-    // localStorage and replays it automatically once Firebase recovers — so no
-    // registration, payment or check-in is ever lost.
+    // Database write gateway + FitSync offline queue.
     //
-    // Replays use a client-generated doc id + setDoc({merge:true}), so retrying
-    // an op that may have already partly landed never creates a duplicate.
+    // The Firestore SDK never rejects a write on an exhausted quota or a lost
+    // connection: the promise just stays pending and the write dies with the
+    // tab. So writes go over REST, which always answers. If Firestore cannot
+    // take a write right now it is stored in localStorage and replayed later.
+    //
+    // addDoc / setDoc / deleteDoc below replace the SDK functions for the whole
+    // file, so every call site is covered. They resolve when the data is safe
+    // (server or queue) and throw when it is not.
     // ────────────────────────────────────────────────────────────────────────
+    const WRITE_TIMEOUT_MS = 10000;
+    const FS_DOCS = `projects/${firebaseConfig.projectId}/databases/(default)/documents`;
+    const FS_REST = `https://firestore.googleapis.com/v1/${FS_DOCS}`;
+    let writesInFlight = 0;
+
+    function encodeFirestoreValue(v) {
+      if (v === null) return { nullValue: null };
+      if (typeof v === 'string') return { stringValue: v };
+      if (typeof v === 'boolean') return { booleanValue: v };
+      if (typeof v === 'number') {
+        return Number.isSafeInteger(v) ? { integerValue: String(v) }
+          : { doubleValue: Number.isFinite(v) ? v : String(v) };
+      }
+      if (v instanceof Date) return { timestampValue: v.toISOString() };
+      if (Array.isArray(v)) {
+        return { arrayValue: { values: v.map((x) => encodeFirestoreValue(x === undefined ? null : x)) } };
+      }
+      return { mapValue: { fields: encodeFirestoreFields(v) } };
+    }
+    function encodeFirestoreFields(data) {
+      return Object.fromEntries(Object.entries(data)
+        .filter(([, v]) => v !== undefined)
+        .map(([k, v]) => [k, encodeFirestoreValue(v)]));
+    }
+    // Leaf paths, matching what the SDK's {merge:true} touches.
+    function firestoreMergeMask(data, prefix = '') {
+      return Object.entries(data).filter(([, v]) => v !== undefined).flatMap(([k, v]) => {
+        const name = /^[A-Za-z_][A-Za-z0-9_]*$/.test(k) ? k : '`' + k.replace(/\\/g, '\\\\').replace(/`/g, '\\`') + '`';
+        const isMap = v && typeof v === 'object' && !Array.isArray(v) && !(v instanceof Date) && Object.keys(v).length;
+        return isMap ? firestoreMergeMask(v, `${prefix}${name}.`) : [prefix + name];
+      });
+    }
+
+    async function sendFirestoreWrite(op) {
+      const name = `${FS_DOCS}/${op.coll}/${op.id}`;
+      const write = op.type === 'del'
+        ? { delete: name }
+        : { update: { name, fields: encodeFirestoreFields(op.data) } };
+      if (op.type === 'set' && op.merge !== false) write.updateMask = { fieldPaths: firestoreMergeMask(op.data) };
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), WRITE_TIMEOUT_MS);
+      try {
+        const res = await fetch(`${FS_REST}:commit?key=${firebaseConfig.apiKey}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ writes: [write] }),
+          signal: ctrl.signal
+        });
+        if (!res.ok) {
+          const err = new Error(`firestore write failed with status ${res.status}`);
+          err.status = res.status;
+          // Bad data / forbidden: retrying later cannot help.
+          err.permanent = res.status >= 400 && res.status < 500 && ![401, 408, 409, 429].includes(res.status);
+          throw err;
+        }
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
     const FitSync = (() => {
       const Q_KEY = 'fh_sync_queue_v1';
-      let flushing = false;
-      let timer = null;
-      let hadPending = false;
+      let retryTimer = null;
 
       const loadQ = () => { try { return JSON.parse(localStorage.getItem(Q_KEY) || '[]'); } catch (_) { return []; } };
-      const saveQ = (q) => { try { localStorage.setItem(Q_KEY, JSON.stringify(q)); } catch (_) {} updateBadge(q.length); };
+      // Throws if the browser refuses to store: the caller must not report success.
+      const saveQ = (q) => { localStorage.setItem(Q_KEY, JSON.stringify(q)); updateBadge(q); };
       const pendingCount = () => loadQ().length;
-      const genId = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+      const hasPendingFor = (coll, id) => loadQ().some((op) => op.coll === coll && op.id === id);
 
-      function newId(coll) {
-        try { return doc(collection(db, coll)).id; }
-        catch (_) { return 'local_' + genId(); }
-      }
-
-      // Queue a create/update. `id` null → a fresh client id is generated and returned.
-      function enqueueSet(coll, id, data) {
-        const docId = id || newId(coll);
+      function enqueue(op) {
         const q = loadQ();
-        q.push({ opId: genId(), type: 'set', coll, id: docId, data, ts: Date.now(), tries: 0 });
+        q.push({ ...op, opId: Date.now().toString(36) + Math.random().toString(36).slice(2, 8), ts: Date.now(), tries: 0 });
         saveQ(q);
-        flushSoon(400);
-        return docId;
-      }
-      function enqueueDel(coll, id) {
-        const q = loadQ();
-        q.push({ opId: genId(), type: 'del', coll, id, ts: Date.now(), tries: 0 });
-        saveQ(q);
-        flushSoon(400);
+        schedule(20000);
       }
 
-      async function runOp(op) {
-        if (op.type === 'del') await deleteDoc(doc(db, op.coll, op.id));
-        else await setDoc(doc(db, op.coll, op.id), op.data, { merge: true });
-      }
+      /** Re-read the queue on every change: new entries may arrive mid-flush. */
+      function editQ(opId, fn) { saveQ(loadQ().flatMap((op) => (op.opId === opId ? fn(op) : [op]))); }
 
-      async function flush() {
-        if (flushing) return;
-        let q = loadQ();
-        if (!q.length) return;
-        flushing = true;
-        hadPending = true;
-        try {
-          while (q.length) {
-            const op = q[0];
-            try {
-              await runOp(op);
-              q.shift();
-              saveQ(q);
-            } catch (e) {
-              op.tries = (op.tries || 0) + 1;
-              saveQ(q);
-              scheduleRetry();           // still blocked (quota/offline) — keep order, retry later
-              return;
-            }
+      async function drain() {
+        const had = pendingCount();
+        if (!had) return;
+        const stuck = new Set(); // documents whose earlier op failed: keep their order
+        const seen = new Set();
+        for (;;) {
+          const op = loadQ().find((x) => !seen.has(x.opId) && !stuck.has(`${x.coll}/${x.id}`));
+          if (!op) break;
+          seen.add(op.opId);
+          try {
+            await sendFirestoreWrite(op);
+            editQ(op.opId, () => []);
+          } catch (e) {
+            editQ(op.opId, (x) => [{ ...x, tries: (x.tries || 0) + 1, lastError: String(e.message || e) }]);
+            if (!e.permanent) break; // quota/offline: everything else would fail too
+            console.error('queued write rejected, kept in the queue', op.coll, op.id, e);
+            stuck.add(`${op.coll}/${op.id}`);
           }
-          // fully drained
-          if (hadPending) {
-            hadPending = false;
-            try { showToast('ლოკალური ჩანაწერები დასინქრონდა ☁️'); } catch (_) {}
-            try { if (typeof updateAll === 'function') updateAll(); } catch (_) {}
-          }
-        } finally {
-          flushing = false;
         }
+        if (pendingCount()) schedule(30000);
+        else showToast('ლოკალური ჩანაწერები აიტვირთა ბაზაში ☁️');
       }
 
-      function flushSoon(delay = 1500) { clearTimeout(timer); timer = setTimeout(flush, delay); }
-      function scheduleRetry() { clearTimeout(timer); timer = setTimeout(flush, 20000); }
+      // One flush at a time, across all open tabs of this browser.
+      let running = null;
+      function flush() {
+        if (!running) {
+          running = (navigator.locks
+            ? navigator.locks.request('fh_sync_flush', { ifAvailable: true }, (lock) => (lock ? drain() : undefined))
+            : drain()
+          ).catch((e) => console.error('sync flush failed', e)).finally(() => { running = null; });
+        }
+        return running;
+      }
+      function schedule(delay) { clearTimeout(retryTimer); retryTimer = setTimeout(flush, delay); }
 
-      function updateBadge(n) {
-        try {
-          if (!document.body) return;
-          let el = document.getElementById('fhSyncBadge');
-          if (!n) { if (el) el.style.display = 'none'; return; }
-          if (!el) {
-            el = document.createElement('div');
-            el.id = 'fhSyncBadge';
-            el.style.cssText = 'position:fixed;bottom:14px;left:14px;z-index:99999;background:#b45309;color:#fff;padding:8px 14px;border-radius:999px;font-size:12px;font-weight:700;box-shadow:0 4px 14px rgba(0,0,0,.35);cursor:pointer;display:flex;align-items:center;gap:6px;';
-            el.title = 'ლოკალურად შენახული ჩანაწერები — დააწკაპუნე ახლავე ასატვირთად';
-            el.onclick = () => flush();
-            document.body.appendChild(el);
-          }
-          el.style.display = 'flex';
-          el.innerHTML = '<i class="fas fa-cloud-upload-alt"></i> ' + n + ' დასასინქრონებელია';
-        } catch (_) {}
+      function updateBadge(q) {
+        if (!document.body) return;
+        let el = document.getElementById('fhSyncBadge');
+        if (!q.length) { el?.remove(); return; }
+        if (!el) {
+          el = document.createElement('button');
+          el.id = 'fhSyncBadge';
+          el.type = 'button';
+          el.style.cssText = 'position:fixed;bottom:14px;left:14px;z-index:99999;background:#b45309;color:#fff;border:0;padding:8px 14px;border-radius:999px;font-size:12px;font-weight:700;box-shadow:0 4px 14px rgba(0,0,0,.35);cursor:pointer;';
+          el.title = 'ეს ჩანაწერები ჯერ მხოლოდ ამ კომპიუტერშია. დააჭირე ახლავე ასატვირთად.';
+          el.onclick = () => flush();
+          document.body.appendChild(el);
+        }
+        el.textContent = `☁ ${q.length} ჩანაწერი ელოდება ატვირთვას`;
       }
 
-      // Replay triggers: reconnect, tab refocus, a slow safety-net interval, and
-      // an initial pass on load for anything left queued by a previous session.
-      try {
-        window.addEventListener('online', () => flushSoon(300));
-        document.addEventListener('visibilitychange', () => { if (!document.hidden) flushSoon(800); });
-        setInterval(() => { if (pendingCount()) flush(); }, 30000);
-        const kickoff = () => { const n = pendingCount(); if (n) { updateBadge(n); flushSoon(3000); } };
-        if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', kickoff);
-        else kickoff();
-      } catch (_) {}
+      /** Show queued changes on top of what the server returned. */
+      function overlay(coll, list) {
+        return loadQ().filter((op) => op.coll === coll).reduce((acc, op) => applyWriteToList(acc, op), list);
+      }
 
-      return { enqueueSet, enqueueDel, flush, flushSoon, pendingCount, newId };
+      window.addEventListener('online', () => schedule(300));
+      window.addEventListener('storage', (e) => { if (e.key === Q_KEY) updateBadge(loadQ()); });
+      document.addEventListener('visibilitychange', () => { if (!document.hidden && pendingCount()) schedule(800); });
+      const kickoff = () => { const q = loadQ(); if (q.length) { updateBadge(q); schedule(2000); } };
+      if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', kickoff);
+      else kickoff();
+
+      return { enqueue, flush, pendingCount, hasPendingFor, overlay };
     })();
     window.FitSync = FitSync;
+
+    function applyWriteToList(list, op) {
+      if (op.type === 'del') return list.filter((x) => x.id !== op.id);
+      const i = list.findIndex((x) => x.id === op.id);
+      // A partial update for a record we do not have must not become a fake record.
+      if (i < 0) return op.merge ? list : [{ ...op.data, id: op.id }, ...list];
+      const next = [...list];
+      next[i] = { ...next[i], ...op.data, id: op.id };
+      return next;
+    }
+
+    // Reflect a write on screen at once instead of re-reading the collection.
+    const LOCAL_LISTS = ['members', 'transactions', 'products', 'users', 'trainers'];
+    function applyWriteLocally(op) {
+      if (!LOCAL_LISTS.includes(op.coll)) return;
+      window[op.coll] = applyWriteToList(window[op.coll] || [], op);
+      if (op.coll === 'transactions' && op.type === 'del') forgetOldTransaction(op.id);
+      if (!isAuthenticated) return;
+      updateAll();
+      if (op.coll === 'users') safeUiUpdate('users', updateUsersTab);
+      if (op.coll === 'trainers') safeUiUpdate('trainers', updateTrainersTab);
+    }
+
+    const writeChains = new Map(); // writes to one document never overtake each other
+    let lastQueuedToast = 0;
+    function writeDocument(op) {
+      const key = `${op.coll}/${op.id}`;
+      const run = async () => {
+        writesInFlight++;
+        try {
+          let queued = navigator.onLine === false || FitSync.hasPendingFor(op.coll, op.id);
+          if (!queued) {
+            try {
+              await sendFirestoreWrite(op);
+            } catch (e) {
+              if (e.permanent) throw e;
+              console.warn('write queued', key, e);
+              queued = true;
+            }
+          }
+          if (queued) {
+            FitSync.enqueue(op);
+            if (Date.now() - lastQueuedToast > 5000) {
+              lastQueuedToast = Date.now();
+              showToast('ბაზა მიუწვდომელია — შეინახა ამ კომპიუტერში და თავისით აიტვირთება', 'warning');
+            }
+          }
+          applyWriteLocally(op);
+          return { id: op.id, queued };
+        } finally {
+          writesInFlight--;
+        }
+      };
+      const result = (writeChains.get(key) || Promise.resolve()).then(run, run);
+      writeChains.set(key, result);
+      const done = () => { if (writeChains.get(key) === result) writeChains.delete(key); };
+      result.then(done, done);
+      return result;
+    }
+
+    // JSON round trip: the queue stores JSON, so send exactly what it would replay.
+    const plainData = (data) => JSON.parse(JSON.stringify(data));
+    function addDoc(collRef, data) {
+      return writeDocument({ type: 'set', coll: collRef.path, id: doc(collRef).id, data: plainData(data), merge: false });
+    }
+    function setDoc(ref, data, options = {}) {
+      return writeDocument({ type: 'set', coll: ref.parent.path, id: ref.id, data: plainData(data), merge: Boolean(options.merge) });
+    }
+    function deleteDoc(ref) {
+      return writeDocument({ type: 'del', coll: ref.parent.path, id: ref.id });
+    }
+
+    // ── Small on-device cache (IndexedDB), for data that rarely changes ─────
+    const deviceCache = (() => {
+      const open = () => new Promise((resolve, reject) => {
+        const r = indexedDB.open('fh_device_cache', 1);
+        r.onupgradeneeded = () => r.result.createObjectStore('kv');
+        r.onsuccess = () => resolve(r.result);
+        r.onerror = () => reject(r.error);
+      });
+      const run = async (mode, fn) => {
+        const idb = await open();
+        try {
+          return await new Promise((resolve, reject) => {
+            const tx = idb.transaction('kv', mode);
+            const req = fn(tx.objectStore('kv'));
+            tx.oncomplete = () => resolve(req.result);
+            tx.onerror = tx.onabort = () => reject(tx.error);
+          });
+        } finally { idb.close(); }
+      };
+      return {
+        get: (k) => run('readonly', (s) => s.get(k)).catch(() => undefined),
+        set: (k, v) => run('readwrite', (s) => s.put(v, k)).catch((e) => console.warn('device cache write failed', e))
+      };
+    })();
+
+    // ── Transactions: current period live, older ones cached on the device ──
+    const OLD_TX_MAX_AGE_MS = 7 * 86400000;
+    let recentTransactions = [];
+    let oldTransactions = [];
+    function transactionsCutoff() {
+      const now = new Date();
+      return new Date(now.getFullYear(), now.getMonth() - (now.getDate() > 7 ? 0 : 1), 1).toISOString();
+    }
+    const txCutoff = transactionsCutoff();
+    const isOldTransaction = (tx) => !(typeof tx.createdAt === 'string' && tx.createdAt >= txCutoff);
+    function publishTransactions() {
+      window.transactions = FitSync.overlay('transactions', [...recentTransactions, ...oldTransactions])
+        .sort((a, b) => new Date(b.createdAt || 0) - new Date(a.createdAt || 0));
+      updateAll();
+    }
+    function saveOldTransactions(ts) {
+      return deviceCache.set('old_transactions', { cutoff: txCutoff, ts, items: oldTransactions });
+    }
+    async function forgetOldTransaction(id) {
+      recentTransactions = recentTransactions.filter((x) => x.id !== id);
+      if (!oldTransactions.some((x) => x.id === id)) return;
+      oldTransactions = oldTransactions.filter((x) => x.id !== id);
+      const cached = await deviceCache.get('old_transactions');
+      if (cached) saveOldTransactions(cached.ts);
+    }
+    async function loadOldTransactions() {
+      const cached = await deviceCache.get('old_transactions');
+      if (cached) {
+        oldTransactions = cached.items.filter(isOldTransaction);
+        publishTransactions();
+        if (cached.cutoff === txCutoff && Date.now() - cached.ts < OLD_TX_MAX_AGE_MS) return;
+      }
+      try {
+        oldTransactions = (await fetchCollectionViaRest('transactions')).filter(isOldTransaction);
+        saveOldTransactions(Date.now());
+        publishTransactions();
+      } catch (e) {
+        console.warn('older transactions not refreshed', e);
+      }
+    }
+
+    // Collections currently kept up to date by a live listener. Re-reading them
+    // over REST would only burn quota for data already on screen.
+    const liveCollections = new Set();
+
     const PUBLIC_CHECKIN_OVERLAY_ID = 'publicCheckinOverlay';
     // Rate-limit: track last scan time per user session
     const publicCheckinRateMap = {};
@@ -584,9 +774,26 @@ import { initializeApp } from "https://www.gstatic.com/firebasejs/9.23.0/firebas
       return items;
     }
 
-    async function hydrateMembersFromRest() {
+    async function findMembersByContact(input) {
+      const compact = input.replace(/\s/g, '');
+      const equals = (field, value) => ({ fieldFilter: { field: { fieldPath: field }, op: 'EQUAL', value: { stringValue: value } } });
+      const res = await fetch(`${FS_REST}:runQuery?key=${firebaseConfig.apiKey}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ structuredQuery: {
+          from: [{ collectionId: 'members' }],
+          where: { compositeFilter: { op: 'OR', filters: [equals('personalId', input), equals('phone', input), equals('phone', compact)] } },
+          limit: 5
+        } })
+      });
+      if (!res.ok) throw new Error(`member lookup failed with status ${res.status}`);
+      return (await res.json()).filter((row) => row.document).map((row) => parseFirestoreDocument(row.document));
+    }
+
+    async function hydrateMembersFromRest(force = false) {
+      if (!force && liveCollections.has('members')) { updateAll(); return; }
       try {
-        window.members = await fetchCollectionViaRest('members');
+        window.members = FitSync.overlay('members', await fetchCollectionViaRest('members'));
         membersLoadedOnce = true;
         updateAll();
         checkUrlQrParam();
@@ -596,9 +803,10 @@ import { initializeApp } from "https://www.gstatic.com/firebasejs/9.23.0/firebas
       }
     }
 
-    async function hydrateProductsFromRest() {
+    async function hydrateProductsFromRest(force = false) {
+      if (!force && liveCollections.has('products')) { updateAll(); return; }
       try {
-        window.products = await fetchProductsViaRest();
+        window.products = FitSync.overlay('products', await fetchProductsViaRest());
         updateAll();
       } catch (e) {
         console.warn('products rest hydrate failed', e);
@@ -616,11 +824,15 @@ import { initializeApp } from "https://www.gstatic.com/firebasejs/9.23.0/firebas
     }
 
     /** Returns true on success — the REST fallback poller uses this to back off. */
-    async function hydrateTransactionsFromRest() {
+    async function hydrateTransactionsFromRest(force = false) {
+      if (!force && liveCollections.has('transactions')) { updateAll(); return true; }
       try {
-        window.transactions = await fetchTransactionsViaRest();
+        const all = await fetchTransactionsViaRest();
+        recentTransactions = all.filter((tx) => !isOldTransaction(tx));
+        oldTransactions = all.filter(isOldTransaction);
+        saveOldTransactions(Date.now());
         transactionsLoadedOnce = true;
-        updateAll();
+        publishTransactions();
         queueTodayMembershipTransactionReconcile();
         return true;
       } catch (e) {
@@ -635,13 +847,16 @@ import { initializeApp } from "https://www.gstatic.com/firebasejs/9.23.0/firebas
     }
 
     async function fetchActivityLogsViaRest() {
-      return (await fetchCollectionViaRest('activity_logs'))
-        .sort((a, b) => new Date(b.createdAt || 0) - new Date(a.createdAt || 0));
+      const res = await fetch(`${FS_REST}/activity_logs?orderBy=createdAt%20desc&pageSize=50&key=${firebaseConfig.apiKey}`, { cache: 'no-store' });
+      if (!res.ok) throw new Error(`activity_logs fetch failed with status ${res.status}`);
+      return ((await res.json()).documents || []).map(parseFirestoreDocument);
     }
 
-    async function hydrateUsersFromRest() {
+    async function hydrateUsersFromRest(force = false) {
       try {
-        window.users = await fetchUsersViaRest();
+        if (force || !liveCollections.has('users')) {
+          window.users = FitSync.overlay('users', await fetchUsersViaRest());
+        }
         usersLoadedOnce = true;
         if (currentUser?.id) {
           const refreshedCurrentUser = window.users.find((item) => item.id === currentUser.id);
@@ -664,9 +879,11 @@ import { initializeApp } from "https://www.gstatic.com/firebasejs/9.23.0/firebas
         .sort((a, b) => String(a.firstName || '').localeCompare(String(b.firstName || ''), 'ka'));
     }
 
-    async function hydrateTrainersFromRest() {
+    async function hydrateTrainersFromRest(force = false) {
       try {
-        window.trainers = await fetchTrainersViaRest();
+        if (force || !liveCollections.has('trainers')) {
+          window.trainers = FitSync.overlay('trainers', await fetchTrainersViaRest());
+        }
         trainersLoadedOnce = true;
         safeUiUpdate('trainers', updateTrainersTab);
       } catch (e) {
@@ -675,18 +892,19 @@ import { initializeApp } from "https://www.gstatic.com/firebasejs/9.23.0/firebas
     }
 
     function loadTrainers() {
-      hydrateTrainersFromRest();
       if (trainersStreamStarted) return;
       trainersStreamStarted = true;
       const q = query(collection(db, "trainers"));
+      liveCollections.add('trainers');
       onSnapshot(q, (snapshot) => {
-        window.trainers = snapshot.docs
-          .map((d) => ({ id: d.id, ...d.data() }))
+        if (snapshot.metadata.fromCache && snapshot.empty) return; // nothing cached yet
+        window.trainers = FitSync.overlay('trainers', snapshot.docs.map((d) => ({ id: d.id, ...d.data() })))
           .sort((a, b) => String(a.firstName || '').localeCompare(String(b.firstName || ''), 'ka'));
         trainersLoadedOnce = true;
         safeUiUpdate('trainers', updateTrainersTab);
       }, (error) => {
         console.warn('trainers snapshot failed, using rest fallback', error);
+        liveCollections.delete('trainers');
         hydrateTrainersFromRest();
       });
     }
@@ -707,6 +925,12 @@ import { initializeApp } from "https://www.gstatic.com/firebasejs/9.23.0/firebas
       try {
         existingUsers = await fetchUsersViaRest();
       } catch (e) {
+        const cachedUsers = await deviceCache.get('users');
+        if (cachedUsers?.length) {
+          window.users = cachedUsers;
+          usersLoadedOnce = true;
+          return cachedUsers;
+        }
         const message = String(e?.message || '');
         if (message.includes('429') || message.includes('403') || message.includes('cooldown')) {
           window.users = DEFAULT_LOCAL_USERS.map((item) => ({ ...item }));
@@ -716,7 +940,8 @@ import { initializeApp } from "https://www.gstatic.com/firebasejs/9.23.0/firebas
         throw e;
       }
       if (existingUsers.length > 0) {
-        window.users = existingUsers;
+        window.users = FitSync.overlay('users', existingUsers);
+        deviceCache.set('users', existingUsers);
         usersLoadedOnce = true;
         return existingUsers;
       }
@@ -771,10 +996,10 @@ import { initializeApp } from "https://www.gstatic.com/firebasejs/9.23.0/firebas
 
     window.refreshFinancialData = async function() {
       await Promise.all([
-        hydrateUsersFromRest(),
-        hydrateMembersFromRest(),
-        hydrateProductsFromRest(),
-        hydrateTransactionsFromRest()
+        hydrateUsersFromRest(true),
+        hydrateMembersFromRest(true),
+        hydrateProductsFromRest(true),
+        hydrateTransactionsFromRest(true)
       ]);
       showToast('მონაცემები განახლდა');
     };
@@ -870,6 +1095,12 @@ import { initializeApp } from "https://www.gstatic.com/firebasejs/9.23.0/firebas
 
     async function reconcileTodayMembershipTransactions() {
       if (!window.members.length) return;
+      // A payment still being sent or waiting in the queue is not "missing";
+      // restoring it here would record the money twice.
+      if (writesInFlight || FitSync.pendingCount()) {
+        financeReconcileTimer = setTimeout(reconcileTodayMembershipTransactions, 15000);
+        return;
+      }
       const today = new Date();
       const missingTransactions = [];
 
@@ -976,31 +1207,10 @@ import { initializeApp } from "https://www.gstatic.com/firebasejs/9.23.0/firebas
         docRef = await addDoc(collection(db, "transactions"), payload);
       } catch (e) {
         console.error('transaction write failed', e);
-        try {
-          const restTransactions = await fetchTransactionsViaRest();
-          const recoveredTransaction = restTransactions.find((item) =>
-            item.type === payload?.type &&
-            item.category === payload?.category &&
-            String(item.description || '') === String(payload?.description || '') &&
-            Number(item.amount || 0) === Number(payload?.amount || 0) &&
-            String(item.createdAt || '') === String(payload?.createdAt || '')
-          );
-          if (recoveredTransaction) {
-            window.transactions = restTransactions;
-            updateAll();
-            console.warn('transaction recovered from firestore after SDK error', recoveredTransaction.id);
-            return true;
-          }
-        } catch (recoveryError) {
-          console.error('transaction recovery failed', recoveryError);
-        }
-        // Not on the server — queue it so the payment is never lost.
-        const queuedId = FitSync.enqueueSet('transactions', null, payload);
-        try { prependTransactionLocally({ id: queuedId, ...payload }); } catch (_) {}
         if (!options.silent) {
-          showToast('ფინანსური ჩანაწერი შეინახა ლოკალურად — დასინქრონდება ☁️');
+          showToast('ფინანსური ჩანაწერის შენახვა ვერ მოხერხდა', 'error');
         }
-        return true;
+        return false;
       }
       try {
         prependTransactionLocally({ id: docRef.id, ...payload });
@@ -2471,64 +2681,68 @@ ${memberPortalUrl}
         showToast("პაროლი არასწორია!", "error");
         return;
       }
-      let deletedOnline = true;
       try {
         await deleteDoc(doc(db, "members", id));
+        showToast("წევრი წაიშალა!");
+        modal.remove();
+        const details = document.getElementById(`details-${id}`);
+        if (details) details.remove();
       } catch (e) {
-        console.error('member delete queued offline', e);
-        deletedOnline = false;
-        FitSync.enqueueDel('members', id);
+        showToast("შეცდომა", "error");
       }
-      try { window.members = window.members.filter((x) => x.id !== id); updateAll(); } catch (_) {}
-      showToast(deletedOnline ? "წევრი წაიშალა!" : "წაიშალა ლოკალურად — დასინქრონდება ☁️");
-      modal.remove();
-      const details = document.getElementById(`details-${id}`);
-      if (details) details.remove();
     };
 
     function loadMembers() {
-      hydrateMembersFromRest();
       const q = query(collection(db, "members"));
-      onSnapshot(q, (snapshot) => {
-        window.members = snapshot.docs.map(d => ({ id: d.id, ...d.data() }));
-        membersLoadedOnce = true;
+      liveCollections.add('members');
+      // Metadata changes tell us when cached data has been confirmed by the
+      // server. Until then nothing may act on it (reconcile creates payments).
+      onSnapshot(q, { includeMetadataChanges: true }, (snapshot) => {
+        const { fromCache } = snapshot.metadata;
+        if (fromCache && snapshot.empty) return;
+        if (!fromCache) membersLoadedOnce = true;
+        window.members = FitSync.overlay('members', snapshot.docs.map(d => ({ id: d.id, ...d.data() })));
         updateAll();
         checkUrlQrParam();
         queueTodayMembershipTransactionReconcile();
       }, (error) => {
         console.warn('members snapshot failed, using rest fallback', error);
+        liveCollections.delete('members');
         hydrateMembersFromRest();
       });
     }
 
     function loadProducts() {
-      hydrateProductsFromRest();
       const q = query(collection(db, "products"));
+      liveCollections.add('products');
       onSnapshot(q, (snapshot) => {
-        window.products = snapshot.docs
-          .map((d) => ({ id: d.id, ...d.data() }))
+        if (snapshot.metadata.fromCache && snapshot.empty) return; // nothing cached yet
+        window.products = FitSync.overlay('products', snapshot.docs.map((d) => ({ id: d.id, ...d.data() })))
           .sort((a, b) => String(a.name || '').localeCompare(String(b.name || ''), 'ka'));
         updateAll();
       }, (error) => {
         console.warn('products snapshot failed, using rest fallback', error);
+        liveCollections.delete('products');
         hydrateProductsFromRest();
       });
     }
 
     function loadTransactions() {
-      hydrateTransactionsFromRest();
       if (transactionsPollingStarted) return;
       transactionsPollingStarted = true;
-      const q = query(collection(db, "transactions"));
-      onSnapshot(q, (snapshot) => {
-        window.transactions = snapshot.docs
-          .map((d) => ({ id: d.id, ...d.data() }))
-          .sort((a, b) => new Date(b.createdAt || 0) - new Date(a.createdAt || 0));
-        transactionsLoadedOnce = true;
-        updateAll();
+      loadOldTransactions();
+      const q = query(collection(db, "transactions"), where('createdAt', '>=', txCutoff));
+      liveCollections.add('transactions');
+      onSnapshot(q, { includeMetadataChanges: true }, (snapshot) => {
+        const { fromCache } = snapshot.metadata;
+        if (fromCache && snapshot.empty) return;
+        if (!fromCache) transactionsLoadedOnce = true;
+        recentTransactions = snapshot.docs.map((d) => ({ id: d.id, ...d.data() }));
+        publishTransactions();
         queueTodayMembershipTransactionReconcile();
       }, (error) => {
         console.warn('transactions snapshot failed, using rest fallback', error);
+        liveCollections.delete('transactions');
         startTransactionsRestFallback();
       });
     }
@@ -2566,13 +2780,13 @@ ${memberPortalUrl}
     }
 
     function loadUsers() {
-      hydrateUsersFromRest();
       if (usersStreamStarted) return;
       usersStreamStarted = true;
       const q = query(collection(db, "users"));
+      liveCollections.add('users');
       onSnapshot(q, (snapshot) => {
-        window.users = snapshot.docs
-          .map((d) => ({ id: d.id, ...d.data() }))
+        if (snapshot.metadata.fromCache && snapshot.empty) return; // nothing cached yet
+        window.users = FitSync.overlay('users', snapshot.docs.map((d) => ({ id: d.id, ...d.data() })))
           .sort((a, b) => String(a.firstName || a.username || '').localeCompare(String(b.firstName || b.username || ''), 'ka'));
         usersLoadedOnce = true;
         if (currentUser?.id) {
@@ -2588,15 +2802,15 @@ ${memberPortalUrl}
         applyRoleVisibility();
       }, (error) => {
         console.warn('users snapshot failed, using rest fallback', error);
+        liveCollections.delete('users');
         hydrateUsersFromRest();
       });
     }
 
     function loadActivityLogs() {
-      hydrateActivityLogsFromRest();
       if (activityLogsStreamStarted) return;
       activityLogsStreamStarted = true;
-      const q = query(collection(db, "activity_logs"));
+      const q = query(collection(db, "activity_logs"), orderBy('createdAt', 'desc'), limit(50));
       onSnapshot(q, (snapshot) => {
         window.activityLogs = snapshot.docs
           .map((d) => ({ id: d.id, ...d.data() }))
@@ -2652,42 +2866,25 @@ ${memberPortalUrl}
     }
 
     async function createMember(m, options = {}) {
-      const memberPayload = {
-        ...m,
-        // Assign a code at registration if one wasn't supplied.
-        memberCode: m.memberCode || String(getNextMemberCode()),
-        createdByUserId: m.createdByUserId || currentUser?.id || null,
-        createdByFullName: m.createdByFullName || getCurrentUserDisplayName() || null,
-        createdByUsername: m.createdByUsername || currentUser?.username || null,
-        createdByRole: m.createdByRole || currentUserRole || null,
-        lastMembershipPaymentMethod: options.paymentMethod || m.lastMembershipPaymentMethod || 'CASH',
-        lastMembershipPaymentNote: options.note || m.lastMembershipPaymentNote || null,
-        lastMembershipHandledByUserId: currentUser?.id || null,
-        lastMembershipHandledByUsername: currentUser?.username || null,
-        lastMembershipHandledByFullName: getCurrentUserDisplayName() || null,
-        lastMembershipHandledByRole: currentUserRole || null,
-        lastMembershipHandledAt: new Date().toISOString()
-      };
       try {
-        let memberId = null;
-        let online = true;
-        try {
-          const docRef = await addDoc(collection(db, "members"), memberPayload);
-          memberId = docRef.id;
-        } catch (writeErr) {
-          // Firebase unreachable / quota exhausted — never drop the registration.
-          console.error('member create queued offline', writeErr);
-          online = false;
-          memberId = FitSync.enqueueSet('members', null, memberPayload);
-        }
-        const memberWithId = { ...memberPayload, id: memberId };
-        // Optimistic local insert so the member is usable immediately even offline.
-        // When the live snapshot later replaces window.members with server truth
-        // it carries the same id (we queued a setDoc with it), so no duplicate.
-        try {
-          if (!window.members.some((x) => x.id === memberId)) window.members.push(memberWithId);
-          updateAll();
-        } catch (_) {}
+        const memberPayload = {
+          ...m,
+          // Assign a code at registration if one wasn't supplied.
+          memberCode: m.memberCode || String(getNextMemberCode()),
+          createdByUserId: m.createdByUserId || currentUser?.id || null,
+          createdByFullName: m.createdByFullName || getCurrentUserDisplayName() || null,
+          createdByUsername: m.createdByUsername || currentUser?.username || null,
+          createdByRole: m.createdByRole || currentUserRole || null,
+          lastMembershipPaymentMethod: options.paymentMethod || m.lastMembershipPaymentMethod || 'CASH',
+          lastMembershipPaymentNote: options.note || m.lastMembershipPaymentNote || null,
+          lastMembershipHandledByUserId: currentUser?.id || null,
+          lastMembershipHandledByUsername: currentUser?.username || null,
+          lastMembershipHandledByFullName: getCurrentUserDisplayName() || null,
+          lastMembershipHandledByRole: currentUserRole || null,
+          lastMembershipHandledAt: new Date().toISOString()
+        };
+        const docRef = await addDoc(collection(db, "members"), memberPayload);
+        const memberWithId = { ...memberPayload, id: docRef.id };
         const membershipTransactionSaved = await recordMembershipTransaction('membership_registration', memberWithId, options);
         await logDateAudit(
           'create_member',
@@ -2696,12 +2893,12 @@ ${memberPortalUrl}
           { startDate: memberPayload.subscriptionStartDate, endDate: memberPayload.subscriptionEndDate },
           { source: 'registration_form' }
         );
-        showToast(online ? "დარეგისტრირდა!" : "დარეგისტრირდა — შეინახა ლოკალურად, დასინქრონდება ☁️");
-        if (online && !membershipTransactionSaved) {
+        showToast("დარეგისტრირდა!");
+        if (!membershipTransactionSaved) {
           showToast('ფინანსური ჩანაწერი მოგვიანებით აღდგება', 'warning');
         }
-
-        if (memberPayload.email && online) {
+        
+        if (memberPayload.email) {
           // მხოლოდ ერთი წერილი: welcome + QR იმავე წერილში
           setTimeout(() => sendWelcomeEmail(memberWithId), 1000);
         }
@@ -2711,9 +2908,9 @@ ${memberPortalUrl}
         }
         return true;
       }
-      catch (e) {
+      catch (e) { 
         console.error(e);
-        showToast("შეცდომა", 'error');
+        showToast("შეცდომა", 'error'); 
         return false;
       }
     }
@@ -2725,7 +2922,7 @@ ${memberPortalUrl}
      */
     window.assignMemberCodes = async function(sendEmails) {
       if (!isAdmin()) { showToast('მხოლოდ ადმინისტრატორისთვის', 'error'); return; }
-      await hydrateMembersFromRest().catch(() => {});
+      await hydrateMembersFromRest(true).catch(() => {});
 
       const missing = window.members
         .filter((m) => !m.memberCode)
@@ -2809,15 +3006,9 @@ ${memberPortalUrl}
         return true;
       }
       catch (e) {
-        console.error('member update queued offline', e);
-        FitSync.enqueueSet('members', m.id, m);
-        try {
-          const i = window.members.findIndex((x) => x.id === m.id);
-          if (i >= 0) window.members[i] = { ...window.members[i], ...m };
-          updateAll();
-        } catch (_) {}
-        showToast('შეინახა ლოკალურად — დასინქრონდება ☁️');
-        return true;
+        console.error(e);
+        showToast('წევრის შენახვა ვერ მოხერხდა', 'error');
+        return false;
       }
     }
 
@@ -2826,14 +3017,8 @@ ${memberPortalUrl}
         await setDoc(doc(db, "members", id), fields, { merge: true });
         return true;
       } catch (e) {
-        console.error('member fields update queued offline', e);
-        FitSync.enqueueSet('members', id, fields);
-        try {
-          const i = window.members.findIndex((x) => x.id === id);
-          if (i >= 0) window.members[i] = { ...window.members[i], ...fields };
-          updateAll();
-        } catch (_) {}
-        return true;
+        console.error(e);
+        return false;
       }
     }
 
@@ -2870,14 +3055,10 @@ ${memberPortalUrl}
         } catch (recoveryError) {
           console.error('product save recovery failed', recoveryError);
         }
-        // Not on the server — queue it so the product change is never lost.
-        savedId = FitSync.enqueueSet('products', product.id || null, payload);
-        const queuedProduct = { id: savedId, ...payload };
-        try { upsertLocalProduct(queuedProduct); } catch (_) {}
         if (!options.silent) {
-          showToast('პროდუქტი შეინახა ლოკალურად — დასინქრონდება ☁️');
+          showToast('პროდუქტის შენახვა ვერ მოხერხდა', 'error');
         }
-        return { ok: true, id: savedId, product: queuedProduct, queued: true };
+        return { ok: false, id: null, product: null };
       }
       const savedProduct = { id: savedId, ...payload };
       try {
@@ -2920,8 +3101,7 @@ ${memberPortalUrl}
       try {
         await addDoc(collection(db, "member_date_history"), payload);
       } catch (e) {
-        console.error('date audit write queued offline', e);
-        try { FitSync.enqueueSet('member_date_history', null, payload); } catch (_) {}
+        console.error('date audit write failed', e);
       }
     }
 
@@ -3526,8 +3706,8 @@ ${memberPortalUrl}
     }
 
     async function saveTrainerRecord(trainer) {
-      const { id, ...payload } = trainer;
       try {
+        const { id, ...payload } = trainer;
         if (id) {
           await setDoc(doc(db, "trainers", id), payload, { merge: true });
           return { ok: true, id };
@@ -3535,10 +3715,9 @@ ${memberPortalUrl}
         const docRef = await addDoc(collection(db, "trainers"), payload);
         return { ok: true, id: docRef.id };
       } catch (e) {
-        console.error('trainer save queued offline', e);
-        const savedId = FitSync.enqueueSet('trainers', id || null, payload);
-        showToast('ტრენერი შეინახა ლოკალურად — დასინქრონდება ☁️');
-        return { ok: true, id: savedId };
+        console.error('trainer save failed', e);
+        showToast('ტრენერის შენახვა ვერ მოხერხდა', 'error');
+        return { ok: false };
       }
     }
 
@@ -3710,8 +3889,8 @@ ${memberPortalUrl}
     }
 
     async function saveUserRecord(user) {
-      const { id, ...payload } = user;
       try {
+        const { id, ...payload } = user;
         if (id) {
           await setDoc(doc(db, "users", id), payload, { merge: true });
           return { ok: true, id, user: { id, ...payload } };
@@ -3719,10 +3898,9 @@ ${memberPortalUrl}
         const docRef = await addDoc(collection(db, "users"), payload);
         return { ok: true, id: docRef.id, user: { id: docRef.id, ...payload } };
       } catch (e) {
-        console.error('user save queued offline', e);
-        const savedId = FitSync.enqueueSet('users', id || null, payload);
-        showToast('იუზერი შეინახა ლოკალურად — დასინქრონდება ☁️');
-        return { ok: true, id: savedId, user: { id: savedId, ...payload } };
+        console.error('user save failed', e);
+        showToast('იუზერის შენახვა ვერ მოხერხდა', 'error');
+        return { ok: false, id: null, user: null };
       }
     }
 
@@ -4211,33 +4389,31 @@ ${memberPortalUrl}
 
     async function logMemberVisit(member, result, reason, source, remainingAfter = undefined) {
       if (!member?.id) return;
-      const visitDoc = {
-        memberId: member.id,
-        memberName: `${member.firstName || ''} ${member.lastName || ''}`.trim(),
-        phone: member.phone || '—',
-        personalId: member.personalId || '—',
-        subscriptionStatus: getEffectiveStatus(member),
-        subscriptionType: member.subscriptionType || '—',
-        // Snapshot of the subscription this visit belonged to, so the history
-        // can group visits by the exact plan/period they were used against.
-        subscriptionStartDate: member.subscriptionStartDate || null,
-        subscriptionEndDate: member.subscriptionEndDate || null,
-        subscriptionPrice: member.subscriptionPrice != null ? member.subscriptionPrice : null,
-        // Visits left AFTER this check-in. null = unlimited plan.
-        remainingVisits: remainingAfter !== undefined ? remainingAfter : (member.remainingVisits ?? null),
-        result,
-        reason: reason || '',
-        qrToken: '',
-        checkInTime: new Date().toISOString(),
-        source,
-        loggedBy: getCurrentUserDisplayName() || 'admin'
-      };
       try {
-        const { collection: col, addDoc: aDoc } = await import('https://www.gstatic.com/firebasejs/9.23.0/firebase-firestore.js');
-        await aDoc(col(db, 'check_ins'), visitDoc);
-      } catch (_) {
-        // Quota / offline — keep the visit so the day's entries are never lost.
-        try { FitSync.enqueueSet('check_ins', null, visitDoc); } catch (_) {}
+        await addDoc(collection(db, 'check_ins'), {
+          memberId: member.id,
+          memberName: `${member.firstName || ''} ${member.lastName || ''}`.trim(),
+          phone: member.phone || '—',
+          personalId: member.personalId || '—',
+          subscriptionStatus: getEffectiveStatus(member),
+          subscriptionType: member.subscriptionType || '—',
+          // Snapshot of the subscription this visit belonged to, so the history
+          // can group visits by the exact plan/period they were used against.
+          subscriptionStartDate: member.subscriptionStartDate || null,
+          subscriptionEndDate: member.subscriptionEndDate || null,
+          subscriptionPrice: member.subscriptionPrice != null ? member.subscriptionPrice : null,
+          // Visits left AFTER this check-in. null = unlimited plan.
+          remainingVisits: remainingAfter !== undefined ? remainingAfter : (member.remainingVisits ?? null),
+          result,
+          reason: reason || '',
+          qrToken: '',
+          checkInTime: new Date().toISOString(),
+          source,
+          loggedBy: getCurrentUserDisplayName() || 'admin'
+        });
+      } catch (e) {
+        console.error('visit log failed', e);
+        showToast('ვიზიტის ისტორიაში ჩაწერა ვერ მოხერხდა', 'error');
       }
     }
 
@@ -4448,8 +4624,7 @@ ${memberPortalUrl}
         ...meta
       };
       try {
-        const { setDoc, doc: firestoreDoc } = await import('https://www.gstatic.com/firebasejs/9.23.0/firebase-firestore.js');
-        await setDoc(firestoreDoc(db, GYM_SETTINGS_COLLECTION, gymQrDocId), payload);
+        await setDoc(doc(db, GYM_SETTINGS_COLLECTION, gymQrDocId), payload);
       } catch (e) {
         console.error('saveGymQrToken error', e);
         throw e;
@@ -4711,7 +4886,7 @@ ${memberPortalUrl}
             }
           }
         } catch (_) {}
-      }, 10000);
+      }, 30000);
     }
 
     function showCheckInPopup(data) {
@@ -4792,7 +4967,8 @@ ${memberPortalUrl}
         }
 
         // Find member by personalId or phone
-        await hydrateMembersFromRest();
+        if (!liveCollections.has('members')) window.members = await findMembersByContact(input);
+        if (!window.members.length) await hydrateMembersFromRest(true); // e.g. phone stored with spaces
         const member = window.members.find(m =>
           (m.personalId && m.personalId.trim() === input) ||
           (m.phone && m.phone.trim() === input) ||
@@ -4861,20 +5037,9 @@ ${memberPortalUrl}
         checkInTime: new Date().toISOString()
       };
       try {
-        const { collection: col, addDoc } = await import('https://www.gstatic.com/firebasejs/9.23.0/firebase-firestore.js');
-        await addDoc(col(db, QR_CHECKIN_COLLECTION), doc);
+        await addDoc(collection(db, QR_CHECKIN_COLLECTION), doc);
       } catch (e) {
-        // REST fallback
-        try {
-          const pid = firebaseConfig.projectId;
-          const url = `https://firestore.googleapis.com/v1/projects/${pid}/databases/(default)/documents/${QR_CHECKIN_COLLECTION}`;
-          const body = { fields: Object.fromEntries(Object.entries(doc).map(([k,v]) => [k, {stringValue: String(v)}])) };
-          const resp = await fetch(url, { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(body) });
-          if (!resp.ok) throw new Error('status ' + resp.status);
-        } catch (_) {
-          // Still failed (quota/offline) — queue so the check-in is never lost.
-          try { FitSync.enqueueSet(QR_CHECKIN_COLLECTION, null, doc); } catch (_) {}
-        }
+        console.error('public check-in log failed', e);
       }
       return doc;
     }
@@ -6459,17 +6624,15 @@ ${memberPortalUrl}
       const confirmed = confirm(`წაიშალოს პროდუქტი "${product.name}"?`);
       if (!confirmed) return;
 
-      let prodDeletedOnline = true;
       try {
         await deleteDoc(doc(db, "products", productId));
+        window.products = window.products.filter((item) => item.id !== productId);
+        updateAll();
+        showToast('პროდუქტი წაიშალა');
       } catch (e) {
-        console.error('product delete queued offline', e);
-        prodDeletedOnline = false;
-        try { FitSync.enqueueDel('products', productId); } catch (_) {}
+        console.error('product delete failed', e);
+        showToast('პროდუქტის წაშლა ვერ მოხერხდა', 'error');
       }
-      window.products = window.products.filter((item) => item.id !== productId);
-      updateAll();
-      showToast(prodDeletedOnline ? 'პროდუქტი წაიშალა' : 'წაიშალა ლოკალურად — დასინქრონდება ☁️');
     };
 
     window.saveProduct = async function() {
@@ -7295,11 +7458,17 @@ ${memberPortalUrl}
       }
     }
 
+    /** Last plans seen on this device; built-in prices only if there are none. */
+    async function getFallbackPlans() {
+      const cached = await deviceCache.get('subscription_plans');
+      return cached?.length ? cached : DEFAULT_SUBSCRIPTION_PLANS.map((item) => ({ ...item }));
+    }
+
     async function loadSubscriptionPlansFromRest() {
       try {
         if (isRestRateLimited('subscription_plans')) {
           if (!window.subscriptionPlans.length) {
-            window.subscriptionPlans = DEFAULT_SUBSCRIPTION_PLANS.map((item) => ({ ...item }));
+            window.subscriptionPlans = await getFallbackPlans();
           }
           populateSubscriptionSelects('');
           return;
@@ -7310,7 +7479,7 @@ ${memberPortalUrl}
           if (res.status === 429) {
             markRestRateLimited('subscription_plans');
             if (!window.subscriptionPlans.length) {
-              window.subscriptionPlans = DEFAULT_SUBSCRIPTION_PLANS.map((item) => ({ ...item }));
+              window.subscriptionPlans = await getFallbackPlans();
             }
             populateSubscriptionSelects('');
             return;
@@ -7333,20 +7502,21 @@ ${memberPortalUrl}
             order: Number(f.order?.integerValue || 99)
           };
         }).filter(p => p.active).sort((a, b) => a.order - b.order);
+        if (window.subscriptionPlans.length) deviceCache.set('subscription_plans', window.subscriptionPlans);
 
         if (window.subscriptionPlans.length === 0) {
           if (!subscriptionPlansSeedAttempted) {
             subscriptionPlansSeedAttempted = true;
             await seedDefaultPlans();
           } else {
-            window.subscriptionPlans = DEFAULT_SUBSCRIPTION_PLANS.map((item) => ({ ...item }));
+            window.subscriptionPlans = await getFallbackPlans();
           }
         }
         populateSubscriptionSelects('');
       } catch(e) {
         console.error('loadSubscriptionPlansFromRest error', e);
         if (!window.subscriptionPlans.length) {
-          window.subscriptionPlans = DEFAULT_SUBSCRIPTION_PLANS.map((item) => ({ ...item }));
+          window.subscriptionPlans = await getFallbackPlans();
           populateSubscriptionSelects('');
         }
       }
@@ -7383,7 +7553,7 @@ ${memberPortalUrl}
         }
       }
       if (!window.subscriptionPlans.length) {
-        window.subscriptionPlans = DEFAULT_SUBSCRIPTION_PLANS.map((item) => ({ ...item }));
+        window.subscriptionPlans = await getFallbackPlans();
       }
       populateSubscriptionSelects('');
     }
@@ -7464,27 +7634,11 @@ ${memberPortalUrl}
       }
 
       const pid = 'fit-house-gym-d3595';
-      const fields = {
-        name: {stringValue: name},
-        type: {stringValue: type},
-        price: {integerValue: String(price)},
-        durationDays: {integerValue: String(durationDays)},
-        remainingVisits: remainingVisits === null ? {nullValue: null} : {integerValue: String(remainingVisits)},
-        active: {booleanValue: true},
-        order: {integerValue: String(order)}
-      };
+      const plan = { name, type, price, durationDays, remainingVisits, active: true, order };
 
       try {
-        if (id) {
-          const updateMask = Object.keys(fields).map(k => `updateMask.fieldPaths=${k}`).join('&');
-          await fetch(`https://firestore.googleapis.com/v1/projects/${pid}/databases/(default)/documents/subscription_plans/${id}?${updateMask}`, {
-            method: 'PATCH', headers: {'Content-Type':'application/json'}, body: JSON.stringify({fields})
-          });
-        } else {
-          await fetch(`https://firestore.googleapis.com/v1/projects/${pid}/databases/(default)/documents/subscription_plans`, {
-            method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({fields})
-          });
-        }
+        if (id) await setDoc(doc(db, 'subscription_plans', id), plan, { merge: true });
+        else await addDoc(collection(db, 'subscription_plans'), plan);
         window.closePlanForm();
         await loadSubscriptionPlansFromRest();
         renderSubscriptionPlansTable();
@@ -7502,9 +7656,7 @@ ${memberPortalUrl}
       if (!confirm(`წავშალოთ პლანი "${plan?.name}"?`)) return;
       const pid = 'fit-house-gym-d3595';
       try {
-        await fetch(`https://firestore.googleapis.com/v1/projects/${pid}/databases/(default)/documents/subscription_plans/${planId}`, {
-          method: 'DELETE'
-        });
+        await deleteDoc(doc(db, 'subscription_plans', planId));
         await loadSubscriptionPlansFromRest();
         renderSubscriptionPlansTable();
         populateSubscriptionSelects('');
