@@ -60,12 +60,12 @@
         <p class="auth-brand-subtitle">GYM MANAGEMENT SYSTEM</p>
       </div>
 
-      <div class="auth-panel">
+      <form class="auth-panel" id="loginForm" onsubmit="login(); return false;">
         <div class="auth-field">
           <label for="loginUsername">USERNAME / PERSONAL ID</label>
           <div class="auth-input-wrap">
             <i class="far fa-user"></i>
-            <input type="text" id="loginUsername" placeholder="admin / პირადი ნომერი" class="auth-input">
+            <input type="text" id="loginUsername" name="username" autocomplete="username" placeholder="admin / პირადი ნომერი" class="auth-input">
           </div>
         </div>
 
@@ -75,16 +75,16 @@
           </div>
           <div class="auth-input-wrap" style="position:relative;">
             <i class="far fa-lock"></i>
-            <input type="password" id="adminPassword" placeholder="••••••••" class="auth-input">
+            <input type="password" id="adminPassword" name="password" autocomplete="current-password" placeholder="••••••••" class="auth-input">
             <button type="button" class="pw-toggle-btn" onclick="togglePwVisibility('adminPassword', this)"><i class="fas fa-eye"></i></button>
           </div>
         </div>
 
-        <button class="auth-submit-btn" id="loginSubmitBtn" onclick="login()">
+        <button type="submit" class="auth-submit-btn" id="loginSubmitBtn">
           <i class="fas fa-arrow-right-to-bracket"></i>
           <span>შესვლა</span>
         </button>
-      </div>
+      </form>
 
       <div class="auth-footer">SECURE ADMIN ACCESS</div>
     </div>
